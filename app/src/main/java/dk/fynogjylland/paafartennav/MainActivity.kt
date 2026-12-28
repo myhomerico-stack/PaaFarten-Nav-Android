@@ -5,6 +5,9 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.net.Uri
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
@@ -20,6 +23,24 @@ import org.json.JSONObject
 class MainActivity : AppCompatActivity() {
     private lateinit var web: WebView
     private val baseUrl = "https://minside.fynogjylland.dk/navigator/"
+    private lateinit var led: LedController
+    private val ledPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { if (::led.isInitialized) led.afterPermission() }
+
+    private fun isNavigator(url: String?): Boolean {
+        val u = Uri.parse(url ?: "")
+        return u.scheme == "https" && u.host == "minside.fynogjylland.dk" &&
+            (u.port == -1 || u.port == 443) &&
+            (u.path == "/navigator/" || u.path == "/navigator/index.php" || u.path == "/navigator")
+    }
+
+    private fun injectLedBridge() {
+        if (!isNavigator(web.url) || !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return
+        val code = assets.open("led-bridge.js").bufferedReader().use { it.readText() }
+        web.evaluateJavascript(code, null)
+    }
+
     private var pendingBusReg = ""
     private var pendingBusName = ""
 
@@ -37,6 +58,19 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         web = WebView(this)
         setContentView(web)
+        led = LedController(this) { permissions -> ledPermissionLauncher.launch(permissions) }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(web, "PaaFartenLed",
+                setOf("https://minside.fynogjylland.dk")) { _, message, _, mainFrame, _ ->
+                if (mainFrame && isNavigator(web.url)) {
+                    try {
+                        val data = JSONObject(message.data ?: "")
+                        if (data.optString("action") == "state") led.update(data)
+                        else if (data.optString("action") == "settings") led.openSettings()
+                    } catch (_: Exception) { }
+                }
+            }
+        }
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
@@ -61,6 +95,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 injectBusBridge()
+                if (isNavigator(url)) injectLedBridge() else led.pageLeft()
             }
         }
         requestLocation()
@@ -119,7 +154,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (::web.isInitialized) injectBusBridge()
+        if (::web.isInitialized) { injectBusBridge(); injectLedBridge() }
+    }
+
+    override fun onDestroy() {
+        if (::led.isInitialized) led.close()
+        super.onDestroy()
     }
 
     @Deprecated("Deprecated in Java")
@@ -127,3 +167,4 @@ class MainActivity : AppCompatActivity() {
         if (::web.isInitialized && web.canGoBack()) web.goBack() else super.onBackPressed()
     }
 }
+
